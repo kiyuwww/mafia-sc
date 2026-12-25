@@ -1,0 +1,194 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SoundCloud</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden }
+  iframe { border: 0; width: 100%; height: 20px; display: block; position: absolute; top: 0; left: 0 }
+</style>
+<body>
+<script src="https://w.soundcloud.com/player/api.js"></script>
+<script>
+const say = (...news) => chrome.webview.postMessage(news);
+const looks = {
+  auto_play: false, hide_related: true, show_comments: false, show_user: false, show_reposts: false, single_active: false,
+  show_teaser: false, show_artwork: false, show_playcount: false, sharing: false, download: false, buying: false, visual: false,
+};
+const address = id => 'https://api.soundcloud.com/tracks/' + id;
+const E = SC.Widget.Events;
+
+const slots = [null, null];
+let front = 0;
+let want = null;
+let loudness = 0;
+let settled = false;
+let sought = 0;
+let last = -1;
+
+const blank = () => ({ id: 0, frame: null, widget: null, ready: false, primed: false, priming: false, following: false, seen: -1, then: null });
+const lead = () => slots[front];
+
+function bring(slot, id, then) {
+  if (slot.frame) slot.frame.remove();
+  const frame = document.createElement('iframe');
+  frame.allow = 'autoplay; encrypted-media';
+  frame.src = 'https://w.soundcloud.com/player/?' + new URLSearchParams({ url: address(id), ...looks });
+  document.body.append(frame);
+  const widget = SC.Widget(frame);
+  Object.assign(slot, blank(), { id, frame, widget, then });
+  const mine = () => slot.widget === widget;
+  widget.bind(E.READY, () => {
+    if (!mine() || slot.ready) return;
+    slot.ready = true;
+    widget.bind(E.FINISH, () => {
+      if (mine() && slot === lead() && want && want.play && want.id === id) { want.play = false; say('end', want.gen); }
+    });
+    widget.bind(E.ERROR, () => {
+      if (!mine()) return;
+      if (slot === lead()) { if (want) say('error', want.gen); } else { slot.id = 0; say('warmed'); }
+    });
+    if (slot.then) slot.then();
+  });
+}
+
+function follow(slot) {
+  slot.seen = -1;
+  if (slot.following) return;
+  slot.following = true;
+  const { widget } = slot;
+  widget.bind(E.PLAY_PROGRESS, e => {
+    if (slot.widget !== widget) return;
+    const before = slot.seen;
+    slot.seen = e.currentPosition;
+    if (before < 0 || e.currentPosition <= before) return;
+    if (slot.priming) {
+      slot.priming = false;
+      slot.primed = true;
+      widget.pause();
+      widget.seekTo(0);
+      say('warmed');
+    } else {
+      if (slot !== lead() || !want || !want.play) return;
+      const now = performance.now();
+      if (!settled) {
+        if (Math.abs(e.currentPosition - want.ms) > 1500) {
+          if (now - sought > 600) { sought = now; widget.seekTo(want.ms); }
+          return;
+        }
+        settled = true;
+        widget.setVolume(loudness);
+      }
+      last = e.currentPosition;
+      say('at', want.gen, e.currentPosition);
+    }
+    slot.following = false;
+    widget.unbind(E.PLAY_PROGRESS);
+  });
+}
+
+let watch = 0;
+function guard(tries) {
+  clearTimeout(watch);
+  const { gen } = want;
+  watch = setTimeout(() => {
+    if (!want || want.gen !== gen || !want.play || settled || tries > 2) return;
+    bring(lead(), want.id, () => start(false));
+    guard(tries + 1);
+  }, 5000);
+}
+
+function load(gen, id, ms, play, volume) {
+  loudness = volume;
+  want = { gen, id, ms, play };
+  settled = false;
+  last = -1;
+  const spare = slots[1 - front];
+  if (spare && spare.id === id && !(lead() && lead().id === id)) {
+    if (lead() && lead().ready) lead().widget.pause();
+    front = 1 - front;
+  }
+  const slot = slots[front] ||= blank();
+  slot.priming = false;
+  if (play) guard(0);
+  if (slot.id !== id) return bring(slot, id, () => start(false));
+  if (slot.ready) return start(true);
+  slot.then = () => start(false);
+}
+
+function start(again) {
+  if (!want.play) return;
+  const slot = lead();
+  slot.primed = false;
+  follow(slot);
+  slot.widget.setVolume(want.ms < 500 && !again ? loudness : 0);
+  if (again) { sought = performance.now(); slot.widget.seekTo(want.ms); }
+  slot.widget.play();
+}
+
+function warm(id, deep) {
+  const slot = slots[1 - front] ||= blank();
+  const go = () => {
+    if (!deep) return say('warmed');
+    slot.priming = true;
+    follow(slot);
+    slot.widget.setVolume(0);
+    slot.widget.play();
+  };
+  if (slot.id !== id) return bring(slot, id, go);
+  if (slot.primed || slot.priming) return say('warmed');
+  if (slot.ready) go(); else slot.then = go;
+}
+
+function play() {
+  if (!want) return;
+  want.play = true;
+  const slot = lead();
+  if (!settled) guard(0);
+  if (!slot || !slot.ready) return;
+  if (settled) slot.widget.setVolume(loudness); else follow(slot);
+  slot.widget.play();
+}
+
+function nudge() {
+  const slot = lead();
+  if (!want || !want.play || !slot || !slot.ready) return;
+  want.ms = Math.max(want.ms, last);
+  settled = false;
+  follow(slot);
+  slot.widget.play();
+}
+
+function pause() {
+  if (!want) return;
+  want.play = false;
+  if (lead() && lead().ready) lead().widget.pause();
+}
+
+function seek(ms) {
+  if (!want) return;
+  want.ms = ms;
+  settled = false;
+  const slot = lead();
+  if (!slot || !slot.ready) return;
+  follow(slot);
+  sought = performance.now();
+  slot.widget.seekTo(ms);
+}
+
+function volume(v) {
+  loudness = v;
+  if (settled && lead() && lead().ready) lead().widget.setVolume(v);
+}
+
+setInterval(() => {
+  const slot = lead();
+  if (!want || !want.play || !settled || !slot || !slot.ready) return;
+  const { gen } = want;
+  slot.widget.getPosition(at => {
+    if (!want || want.gen !== gen || !settled || at === last) return;
+    last = at;
+    say('at', gen, at);
+  });
+}, 1000);
+
+say('up');
+</script>
